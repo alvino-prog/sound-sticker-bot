@@ -209,6 +209,69 @@ const ytdlpBaseArgs = () => [
 ]
 
 /**
+ * Fallback Instagram: yt-dlp sering ditolak IG ("empty media response",
+ * butuh cookies login) terutama link /share/. Halaman embed publik
+ * /p/<code>/embed/captioned/ memuat video_url CDN langsung untuk post
+ * publik — ambil dari situ. Tetap dibatasi 64 MB.
+ */
+const downloadInstagramEmbed = async (url) => {
+  const ua = { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+  // DNS di mesin bot kadang EAI_AGAIN sesaat — coba ulang fetch-nya.
+  const fetchRetry = async (target, opts) => {
+    let lastErr
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        return await fetch(target, opts)
+      } catch (err) {
+        lastErr = err
+        await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)))
+      }
+    }
+    throw lastErr
+  }
+  let code = url.match(/\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/)?.[1]
+  if (!code) {
+    // Link /share/<id> redirect ke /reel/<code>/ — ikuti manual.
+    const res = await fetchRetry(url, {
+      headers: ua,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(20_000),
+    })
+    const loc = res.headers.get('location') ?? ''
+    code = loc.match(/\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/)?.[1]
+  }
+  if (!code) throw new Error('kode post Instagram tidak ketemu')
+  const page = await fetchRetry(`https://www.instagram.com/p/${code}/embed/captioned/`, {
+    headers: ua,
+    signal: AbortSignal.timeout(30_000),
+  })
+  if (!page.ok) throw new Error(`embed Instagram HTTP ${page.status}`)
+  const html = await page.text()
+  const raw = html.match(/video_url\\":\\"([^"]+)"/)?.[1]
+  if (!raw) throw new Error('video_url tidak ada di embed Instagram')
+  // URL di embed dobel-escape: \\/ dan \\u0025 dsb.
+  const videoUrl = raw
+    .replace(/\\\\\//g, '/')
+    .replace(/\\\//g, '/')
+    .replace(/\\u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\+$/, '')
+  const vid = await fetchRetry(videoUrl, { headers: ua, signal: AbortSignal.timeout(120_000) })
+  if (!vid.ok) throw new Error(`CDN Instagram HTTP ${vid.status}`)
+  const declared = Number(vid.headers.get('content-length') ?? 0)
+  if (declared > DL_MAX_BYTES) {
+    throw new Error('Video HD-nya lebih dari 64 MB, terlalu besar untuk dikirim.')
+  }
+  const buffer = Buffer.from(await vid.arrayBuffer())
+  if (buffer.length === 0 || buffer.length > DL_MAX_BYTES) {
+    throw new Error('Video HD-nya lebih dari 64 MB, terlalu besar untuk dikirim.')
+  }
+  const title =
+    html.match(/property="og:title" content="([^"]+)"/)?.[1]?.slice(0, 120) ??
+    'Instagram video'
+  return { buffer, title }
+}
+
+/**
  * Unduh satu video HD (maks 1080p, mp4) ke folder sementara.
  * Mengembalikan { buffer, title } atau melempar Error dengan pesan
  * yang aman ditampilkan ke pengguna (detail teknis hanya ke log).
@@ -224,6 +287,14 @@ const downloadVideo = async (url) => {
     info = JSON.parse(out)
   } catch (err) {
     log('dl probe gagal:', err?.message ?? err)
+    if (/(^|\.)instagram\.com$/i.test(new URL(url).hostname)) {
+      try {
+        return await downloadInstagramEmbed(url)
+      } catch (igErr) {
+        log('dl fallback Instagram gagal:', igErr?.message ?? igErr)
+        if (/64 MB/.test(igErr?.message ?? '')) throw igErr
+      }
+    }
     throw new Error('Link tidak bisa dibaca. Pastikan videonya publik dan linknya benar.')
   }
   if (info?.is_live) throw new Error('Video live tidak bisa diunduh.')
@@ -488,11 +559,15 @@ client.on('message', async (msg) => {
       log('dl terkirim ke', target, `(${buffer.length} byte)`)
     } catch (err) {
       log('dl gagal:', err?.message ?? err)
-      await client
-        .send(target)
-        .reply(msg.message())
-        .text(err?.message ?? 'Gagal mengunduh video. Coba lagi nanti.')
-        .catch(() => undefined)
+      // .text() bukan Promise — jangan .catch() langsung (crash).
+      try {
+        await client
+          .send(target)
+          .reply(msg.message())
+          .text(err?.message ?? 'Gagal mengunduh video. Coba lagi nanti.')
+      } catch {
+        // abaikan: pesan error gagal terkirim
+      }
     }
     return
   }
@@ -514,15 +589,18 @@ client.on('message', async (msg) => {
   } catch (err) {
     log('Gagal membuat stiker:', err?.message ?? err)
     const noAudio = /no usable audio|has no audio/i.test(err?.message ?? '')
-    await client
-      .send(targetOf(msg))
-      .reply(msg.message())
-      .text(
-        noAudio
-          ? 'Videomu tidak ada suaranya, jadi stiker suara tidak bisa dibuat. Pakai .stc untuk stiker biasa.'
-          : 'Gagal membuat stiker. Coba kirim ulang.',
-      )
-      .catch(() => undefined)
+    try {
+      await client
+        .send(targetOf(msg))
+        .reply(msg.message())
+        .text(
+          noAudio
+            ? 'Videomu tidak ada suaranya, jadi stiker suara tidak bisa dibuat. Pakai .stc untuk stiker biasa.'
+            : 'Gagal membuat stiker. Coba kirim ulang.',
+        )
+    } catch {
+      // abaikan
+    }
   }
 })
 
@@ -548,10 +626,13 @@ client.on('audio', async (msg) => {
     log('Stiker bersuara (suara custom) terkirim ke', targetOf(msg))
   } catch (err) {
     log('Gagal membuat stiker bersuara:', err?.message ?? err)
-    await client
-      .send(targetOf(msg))
-      .text('Gagal membuat stiker bersuara. Pastikan videonya ada gambarnya dan audionya bisa dipakai.')
-      .catch(() => undefined)
+    try {
+      await client
+        .send(targetOf(msg))
+        .text('Gagal membuat stiker bersuara. Pastikan videonya ada gambarnya dan audionya bisa dipakai.')
+    } catch {
+      // abaikan
+    }
   }
 })
 
