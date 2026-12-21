@@ -1,0 +1,8 @@
+node_modules/
+auth/
+logs/
+zaileys-src/
+*.bak*
+.env
+.env.*
+session/

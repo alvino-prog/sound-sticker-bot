@@ -1,0 +1,1 @@
+{"dependencies":{"@ffmpeg-installer/ffmpeg":"^1.1.0","zaileys":"^4.21.0"},"description":"Bot WhatsApp stiker bersuara (Zaileys) — kirim video, dibalas jadi stiker bersuara 1:1","engines":{"node":">=20"},"name":"sound-sticker-bot","private":true,"scripts":{"start":"node bot.mjs"},"type":"module","version":"1.0.0"}
