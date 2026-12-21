@@ -272,6 +272,38 @@ const downloadInstagramEmbed = async (url) => {
 }
 
 /**
+ * Fallback TikTok: video region-locked (status 10231, mis. video ID
+ * dari IP server US) ditolak yt-dlp. API publik tikwm mengambil dari
+ * region lain dan mengembalikan URL mp4 HD langsung. Tetap cap 64 MB.
+ */
+const downloadTiktokFallback = async (url) => {
+  const ua = { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+  const api = `https://www.tikwm.com/api/?hd=1&url=${encodeURIComponent(url)}`
+  const res = await fetch(api, { headers: ua, signal: AbortSignal.timeout(30_000) })
+  if (!res.ok) throw new Error(`tikwm HTTP ${res.status}`)
+  const json = await res.json().catch(() => null)
+  const data = json?.data
+  const play = data?.hdplay || data?.play
+  if (!play) throw new Error(`tikwm: ${json?.msg ?? 'tidak ada video'}`)
+  const duration = Number(data?.duration ?? 0)
+  if (duration > DL_MAX_DURATION_S) {
+    throw new Error(`Video kepanjangan (${Math.ceil(duration / 60)} menit). Maks 10 menit.`)
+  }
+  const vidUrl = play.startsWith('http') ? play : `https://www.tikwm.com${play}`
+  const vid = await fetch(vidUrl, { headers: ua, signal: AbortSignal.timeout(120_000) })
+  if (!vid.ok) throw new Error(`CDN TikTok HTTP ${vid.status}`)
+  const declared = Number(vid.headers.get('content-length') ?? 0)
+  if (declared > DL_MAX_BYTES) {
+    throw new Error('Video HD-nya lebih dari 64 MB, terlalu besar untuk dikirim.')
+  }
+  const buffer = Buffer.from(await vid.arrayBuffer())
+  if (buffer.length === 0 || buffer.length > DL_MAX_BYTES) {
+    throw new Error('Video HD-nya lebih dari 64 MB, terlalu besar untuk dikirim.')
+  }
+  return { buffer, title: String(data?.title ?? 'TikTok video').slice(0, 120) }
+}
+
+/**
  * Unduh satu video HD (maks 1080p, mp4) ke folder sementara.
  * Mengembalikan { buffer, title } atau melempar Error dengan pesan
  * yang aman ditampilkan ke pengguna (detail teknis hanya ke log).
@@ -293,6 +325,17 @@ const downloadVideo = async (url) => {
       } catch (igErr) {
         log('dl fallback Instagram gagal:', igErr?.message ?? igErr)
         if (/64 MB/.test(igErr?.message ?? '')) throw igErr
+      }
+    }
+    if (/(^|\.)tiktok\.com$/i.test(new URL(url).hostname)) {
+      try {
+        return await downloadTiktokFallback(url)
+      } catch (ttErr) {
+        log('dl fallback TikTok gagal:', ttErr?.message ?? ttErr)
+        if (/64 MB|kepanjangan/.test(ttErr?.message ?? '')) throw ttErr
+      }
+      if (/10231/.test(err?.message ?? '')) {
+        throw new Error('Video TikTok ini terkunci region server bot, belum bisa diunduh. Coba video lain ya.')
       }
     }
     throw new Error('Link tidak bisa dibaca. Pastikan videonya publik dan linknya benar.')
