@@ -1,6 +1,6 @@
-# Bot Stiker Bersuara (WhatsApp)
+# C.C Bot (WhatsApp)
 
-Bot WhatsApp sederhana berbasis [Zaileys](https://github.com/zeative/zaileys)
+C.C Bot — bot WhatsApp sederhana berbasis [Zaileys](https://github.com/zeative/zaileys)
 (pembungkus Baileys / WhatsApp Web, tidak resmi).
 
 **Cara pakai (model perintah, prefix boleh `.` `!` atau `#`):**

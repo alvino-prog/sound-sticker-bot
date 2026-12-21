@@ -1,5 +1,5 @@
 /**
- * Bot stiker — Zaileys (WhatsApp Web, klien tidak resmi)
+ * C.C Bot — Zaileys (WhatsApp Web, klien tidak resmi)
  *
  * Model perintah (prefix boleh . ! atau #):
  *  - stc   : stiker biasa (video -> animasi tanpa suara, foto -> stiker statis)
@@ -41,7 +41,7 @@ import { access, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const PACK = 'Sound Sticker'
+const PACK = 'C.C Bot'
 const AUTHOR = 'Rizky'
 
 const stamp = () => new Date().toISOString()
@@ -367,7 +367,7 @@ const COMMANDS = {
 }
 
 const HELP_TEXT = [
-  '🤖 *Bot Stiker*',
+  '🤖 *C.C Bot*',
   'Prefix perintah: .  !  #',
   '',
   '🖼️ *Stiker*',
@@ -555,4 +555,4 @@ client.on('audio', async (msg) => {
   }
 })
 
-log('Bot stiker bersuara mulai...')
+log('C.C Bot mulai...')
