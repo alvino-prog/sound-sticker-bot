@@ -278,6 +278,63 @@ const downloadInstagramEmbed = async (url) => {
       await rm(dir, { recursive: true, force: true }).catch(() => undefined)
     }
   }
+  // 0) indown.io (downloader publik, tanpa login): IP bot kena 429 IG dan
+  // cobalt cuma kasih thumbnail reel, indown mengembalikan URL CDN asli
+  // (mp4 untuk reel, webp untuk foto). Form butuh _token + cookie sesi.
+  // Cloudflare indown menolak TLS node/curl (403) tapi meloloskan python3,
+  // jadi pengambilan URL-nya lewat helper python3 (spawn tanpa shell).
+  try {
+    const mediaUrls = await new Promise((resolve, reject) => {
+      const py = [
+        'import urllib.request,urllib.parse,re,http.cookiejar,html,json,sys',
+        'post=sys.argv[1]',
+        'cj=http.cookiejar.CookieJar();op=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))',
+        'hd={"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"}',
+        'r=op.open(urllib.request.Request("https://indown.io/en",headers=hd),timeout=30)',
+        'page=r.read().decode("utf8","ignore");final=r.geturl()',
+        'tok=re.search(r\'name="_token" value="([^"]+)"\',page).group(1)',
+        'data=urllib.parse.urlencode({"_token":tok,"link":post,"referer":final,"locale":"en"}).encode()',
+        'r=op.open(urllib.request.Request("https://indown.io/download",data=data,headers={**hd,"Referer":final,"Content-Type":"application/x-www-form-urlencoded"}),timeout=60)',
+        't=r.read().decode("utf8","ignore")',
+        'urls=[];seen=set()',
+        'for x in re.findall(r\'href="([^"]+)"\',t):',
+        ' u=html.unescape(x)',
+        ' k=u.split("?")[0].rsplit("/",1)[-1]',
+        ' if re.match(r"https://[^/]*cdninstagram\\.com/",u) and k not in seen:',
+        '  seen.add(k);urls.append(u)',
+        'print(json.dumps(urls))',
+      ].join('\n')
+      const child = spawn('python3', ['-c', py, postUrl], { stdio: ['ignore', 'pipe', 'pipe'] })
+      let out = ''
+      let errOut = ''
+      const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('indown timeout')) }, 90_000)
+      child.stdout.on('data', (d) => { out += d })
+      child.stderr.on('data', (d) => { errOut += d })
+      child.on('error', (e) => { clearTimeout(timer); reject(e) })
+      child.on('close', (code) => {
+        clearTimeout(timer)
+        if (code !== 0) return reject(new Error(`indown python exit ${code}: ${errOut.trim().slice(-300)}`))
+        try { resolve(JSON.parse(out.trim().split('\n').pop())) } catch { reject(new Error('indown output tidak valid')) }
+      })
+    })
+    log(`dl indown IG -> ${mediaUrls.length} media`)
+    if (mediaUrls.length) {
+      const buffers = []
+      let videoBuf = null
+      for (const u of mediaUrls.slice(0, 10)) {
+        const buf = await fetchCapped(u, 'Medianya')
+        if (isMp4(buf)) { videoBuf = buf; buffers.push(buf) } else buffers.push(await padPhoto(buf))
+      }
+      if (isReel && videoBuf) return { kind: 'video', buffer: videoBuf, title: 'Instagram video' }
+      if (!isReel && buffers.length && !videoBuf) {
+        return { kind: 'image', buffers, buffer: buffers[0], title: 'Instagram' }
+      }
+      if (!isReel && videoBuf) return { kind: 'video', buffer: videoBuf, title: 'Instagram video' }
+    }
+  } catch (err) {
+    log('dl indown IG gagal:', err?.message ?? err)
+    if (/64 MB/.test(err?.message ?? '')) throw err
+  }
   // 1) Cobalt (instance komunitas): reel hanya diterima kalau mp4 asli.
   for (const inst of ['https://rue-cobalt.xenon.zone', 'https://api.cobalt.liubquanti.click', 'https://cobaltapi.cjs.nz']) {
     try {
