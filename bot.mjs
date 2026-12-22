@@ -209,14 +209,15 @@ const ytdlpBaseArgs = () => [
 ]
 
 /**
- * Fallback Instagram: yt-dlp sering ditolak IG ("empty media response",
- * butuh cookies login) terutama link /share/. Halaman embed publik
- * /p/<code>/embed/captioned/ memuat video_url CDN langsung untuk post
- * publik — ambil dari situ. Tetap dibatasi 64 MB.
+ * Instagram: yt-dlp dari IP server sering 429, embed sering 302 login,
+ * cobalt kadang mengembalikan thumbnail jpg untuk reel. Urutan hemat:
+ * cobalt dulu (tanpa hit IP bot ke IG), lalu embed jalur yang benar,
+ * lalu oEmbed (foto saja). ATURAN KERAS: link reel/tv tidak pernah
+ * dikirim sebagai foto/thumbnail — kalau video tidak ketemu, error
+ * jujur. Jenis post diambil dari redirect /share/ (/reel/ vs /p/).
  */
 const downloadInstagramEmbed = async (url) => {
-  const ua = { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
-  // DNS di mesin bot kadang EAI_AGAIN sesaat — coba ulang fetch-nya.
+  const ua = { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36' }
   const fetchRetry = async (target, opts) => {
     let lastErr
     for (let attempt = 0; attempt < 4; attempt += 1) {
@@ -229,98 +230,44 @@ const downloadInstagramEmbed = async (url) => {
     }
     throw lastErr
   }
-  let code = url.match(/\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/)?.[1]
+  let m = url.match(/\/(reel|reels|p|tv)\/([A-Za-z0-9_-]+)/)
+  let kind = m ? (m[1] === 'p' ? 'p' : 'reel') : null
+  let code = m?.[2]
   if (!code) {
-    // Link /share/<id> redirect ke /reel/<code>/ — ikuti manual.
-    const res = await fetchRetry(url, {
-      headers: ua,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(20_000),
-    })
-    const loc = res.headers.get('location') ?? ''
-    code = loc.match(/\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/)?.[1]
+    const res = await fetchRetry(url, { headers: { 'user-agent': 'Mozilla/5.0' }, redirect: 'manual', signal: AbortSignal.timeout(20_000) })
+    let loc = res.headers.get('location') ?? ''
+    if (!loc && res.ok) loc = (await res.text()).match(/instagram\.com\/(?:reel|reels|p|tv)\/[A-Za-z0-9_-]+/)?.[0] ?? ''
+    m = loc.match(/\/(reel|reels|p|tv)\/([A-Za-z0-9_-]+)/)
+    kind = m ? (m[1] === 'p' ? 'p' : 'reel') : null
+    code = m?.[2]
   }
-  if (!code) throw new Error('kode post Instagram tidak ketemu')
-  // Embed dari IP datacenter sering 302 ke login / 429, tapi lolos
-  // sesekali (terbukti di server bot: ~1 dari 4 percobaan 200).
-  // Coba berulang, ganti-ganti jalur /reel/ vs /p/ dan User-Agent,
-  // redirect manual supaya halaman login tidak dianggap sukses.
-  // Hanya HTML embed asli (ada video_url/EmbeddedMediaImage) diterima.
-  // og:image halaman utama TIDAK dipakai: itu crop kotak 640x640
-  // (foto kepotong / video jadi thumbnail) — lebih baik error jujur.
-  const embedUas = [
-    'Twitterbot/1.0',
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-    'facebookexternalhit/1.1',
-  ]
-  let html = null
-  for (let attempt = 0; attempt < 14 && !html; attempt += 1) {
-    const kind = attempt % 2 === 0 ? 'reel' : 'p'
-    try {
-      const page = await fetchRetry(
-        `https://www.instagram.com/${kind}/${code}/embed/captioned/`,
-        {
-          headers: { 'user-agent': embedUas[attempt % embedUas.length] },
-          redirect: 'manual',
-          signal: AbortSignal.timeout(30_000),
-        },
-      )
-      if (page.status === 200) {
-        const text = await page.text()
-        if (/video_url|EmbeddedMediaImage|display_url/.test(text)) html = text
-      }
-      log(`dl embed IG coba ${attempt + 1}/14 (${kind}) -> HTTP ${page.status}${html ? ' OK' : ''}`)
-    } catch (err) {
-      log(`dl embed IG coba ${attempt + 1}/16 gagal:`, err?.message ?? err)
-    }
-    if (!html && attempt < 13) await new Promise((r) => setTimeout(r, 7000))
-  }
-  if (!html) {
-    // Cadangan terakhir: og:video halaman utama (video utuh).
-    // og:image sengaja tidak diambil (crop/thumbnail).
-    try {
-      const main = await fetchRetry(`https://www.instagram.com/p/${code}/`, {
-        headers: { 'user-agent': 'Twitterbot/1.0' },
-        signal: AbortSignal.timeout(30_000),
-      })
-      if (main.ok) {
-        const text = await main.text()
-        if (/property="og:video/.test(text)) html = text
-      }
-    } catch {
-      // abaikan, error di bawah
-    }
-  }
+  if (!code) throw new Error('Link Instagram tidak bisa dibaca. Pastikan linknya benar.')
+  const isReel = kind === 'reel'
+  const postUrl = `https://www.instagram.com/${kind}/${code}/`
+  log(`dl IG ${kind}/${code}`)
   const unescapeUrl = (raw) =>
-    raw
-      .replace(/&amp;/g, '&')
-      .replace(/\\\\\//g, '/')
-      .replace(/\\\//g, '/')
+    raw.replace(/&amp;/g, '&').replace(/\\\\\//g, '/').replace(/\\\//g, '/')
       .replace(/\\u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
       .replace(/\\+$/, '')
   const fetchCapped = async (mediaUrl, label) => {
     const res = await fetchRetry(mediaUrl, { headers: ua, signal: AbortSignal.timeout(120_000) })
     if (!res.ok) throw new Error(`CDN Instagram HTTP ${res.status}`)
     const declared = Number(res.headers.get('content-length') ?? 0)
-    if (declared > DL_MAX_BYTES) {
-      throw new Error(`${label} lebih dari 64 MB, terlalu besar untuk dikirim.`)
-    }
+    if (declared > DL_MAX_BYTES) throw new Error(`${label} lebih dari 64 MB, terlalu besar untuk dikirim.`)
     const buffer = Buffer.from(await res.arrayBuffer())
     if (buffer.length === 0 || buffer.length > DL_MAX_BYTES) {
       throw new Error(`${label} lebih dari 64 MB, terlalu besar untuk dikirim.`)
     }
     return buffer
   }
-  // Pad foto ke kotak (preview WA memotong portrait) + JPEG.
+  const isMp4 = (buf) => buf.length > 12 && buf.toString('ascii', 4, 8) === 'ftyp'
   const padPhoto = async (buf) => {
     const dir = await mkdtemp(join(tmpdir(), 'dl-img-'))
     try {
       await writeFile(join(dir, 'in'), buf)
-      await runFfmpeg([
-        '-y', '-i', join(dir, 'in'),
+      await runFfmpeg(['-y', '-i', join(dir, 'in'),
         '-vf', "pad='max(iw,ih)':'max(iw,ih)':'(ow-iw)/2':'(oh-ih)/2':color=black",
-        '-q:v', '2', join(dir, 'out.jpg'),
-      ])
+        '-q:v', '2', join(dir, 'out.jpg')])
       const out = await readFile(join(dir, 'out.jpg'))
       log(`dl foto IG pad OK (${out.length} byte)`)
       return out
@@ -331,86 +278,95 @@ const downloadInstagramEmbed = async (url) => {
       await rm(dir, { recursive: true, force: true }).catch(() => undefined)
     }
   }
-  if (!html) {
-    // Cadangan cobalt (instance komunitas, tanpa auth): status
-    // redirect/tunnel = satu media, picker = carousel foto/video.
-    const instances = [
-      'https://api.cobalt.liubquanti.click',
-      'https://rue-cobalt.xenon.zone',
-      'https://cobaltapi.cjs.nz',
-    ]
-    for (const inst of instances) {
-      try {
-        const res = await fetchRetry(`${inst}/`, {
-          method: 'POST',
-          headers: { accept: 'application/json', 'content-type': 'application/json' },
-          body: JSON.stringify({ url: `https://www.instagram.com/p/${code}/` }),
-          signal: AbortSignal.timeout(45_000),
-        })
-        const json = await res.json().catch(() => null)
-        log(`dl cobalt IG ${inst} -> ${json?.status ?? res.status}`)
-        if ((json?.status === 'redirect' || json?.status === 'tunnel') && json.url) {
-          const buf = await fetchCapped(json.url, 'Medianya')
-          const isVideo = /\.mp4(\?|$)/i.test(json.url) || /video/.test(json.filename ?? '')
-          return isVideo
-            ? { kind: 'video', buffer: buf, title: 'Instagram video' }
-            : { kind: 'image', buffers: [await padPhoto(buf)], buffer: buf, title: 'Instagram' }
-        }
-        if (json?.status === 'picker' && Array.isArray(json.picker) && json.picker.length) {
-          const buffers = []
-          for (const item of json.picker.slice(0, 10)) {
-            if (!item?.url) continue
-            const buf = await fetchCapped(item.url, 'Medianya')
-            buffers.push(item.type === 'video' ? buf : await padPhoto(buf))
-          }
-          if (buffers.length) {
-            const firstVideo = json.picker[0]?.type === 'video' && buffers.length === 1
-            return firstVideo
-              ? { kind: 'video', buffer: buffers[0], title: 'Instagram video' }
-              : { kind: 'image', buffers, buffer: buffers[0], title: 'Instagram' }
-          }
-        }
-      } catch (err) {
-        log(`dl cobalt IG ${inst} gagal:`, err?.message ?? err)
+  // 1) Cobalt (instance komunitas): reel hanya diterima kalau mp4 asli.
+  for (const inst of ['https://rue-cobalt.xenon.zone', 'https://api.cobalt.liubquanti.click', 'https://cobaltapi.cjs.nz']) {
+    try {
+      const res = await fetchRetry(`${inst}/`, {
+        method: 'POST',
+        headers: { accept: 'application/json', 'content-type': 'application/json', ...ua },
+        body: JSON.stringify({ url: postUrl }),
+        signal: AbortSignal.timeout(45_000),
+      })
+      const json = await res.json().catch(() => null)
+      log(`dl cobalt IG ${inst} -> ${json?.status ?? res.status} ${json?.filename ?? ''}`)
+      if ((json?.status === 'redirect' || json?.status === 'tunnel') && json.url) {
+        const buf = await fetchCapped(json.url, 'Medianya')
+        if (isMp4(buf)) return { kind: 'video', buffer: buf, title: 'Instagram video' }
+        if (!isReel) return { kind: 'image', buffers: [await padPhoto(buf)], buffer: buf, title: 'Instagram' }
+        log('dl cobalt IG reel tapi bukan mp4 (thumbnail) — ditolak')
       }
+      if (json?.status === 'picker' && Array.isArray(json.picker) && json.picker.length) {
+        const buffers = []
+        let videoBuf = null
+        for (const item of json.picker.slice(0, 10)) {
+          if (!item?.url) continue
+          const buf = await fetchCapped(item.url, 'Medianya')
+          if (isMp4(buf)) { videoBuf = buf; buffers.push(buf) } else buffers.push(await padPhoto(buf))
+        }
+        if (isReel && videoBuf) return { kind: 'video', buffer: videoBuf, title: 'Instagram video' }
+        if (!isReel && buffers.length) return { kind: 'image', buffers, buffer: buffers[0], title: 'Instagram' }
+      }
+    } catch (err) {
+      log(`dl cobalt IG ${inst} gagal:`, err?.message ?? err)
     }
-    throw new Error('Instagram lagi membatasi server bot (rate-limit). Coba lagi beberapa menit lagi ya.')
   }
-  const title = (
-    html.match(/property="og:title" content="([^"]+)"/)?.[1] ??
-    html.match(/class="EmbeddedMediaImage" alt="([^"]+)"/)?.[1] ??
-    'Instagram'
+  // 2) Embed jalur benar saja, maks 6x. Reel: wajib ada video_url.
+  const embedUas = ['Twitterbot/1.0', ua['user-agent'], 'facebookexternalhit/1.1']
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try {
+      const page = await fetchRetry(`https://www.instagram.com/${kind}/${code}/embed/captioned/`, {
+        headers: { 'user-agent': embedUas[attempt % embedUas.length] },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(30_000),
+      })
+      const text = page.status === 200 ? await page.text() : ''
+      const rawVideo = text.match(/video_url\\":\\"([^"]+)"/)?.[1]
+      log(`dl embed IG ${attempt + 1}/6 (${kind}) -> HTTP ${page.status}${rawVideo ? ' video_url' : ''}`)
+      if (rawVideo) {
+        const buf = await fetchCapped(unescapeUrl(rawVideo), 'Video HD-nya')
+        if (isMp4(buf)) return { kind: 'video', buffer: buf, title: 'Instagram video' }
+      }
+      if (isReel && text && /is_video\\":true/.test(text)) break // embed reel ini memang tanpa video_url
+      if (!isReel && text) {
+        const imageUrls = []
+        const seen = new Set()
+        for (const mm of text.matchAll(/class="EmbeddedMediaImage"[^>]*\bsrc="([^"]+)"/g)) {
+          const u = unescapeUrl(mm[1])
+          if (!seen.has(u.split('?')[0])) { seen.add(u.split('?')[0]); imageUrls.push(u) }
+        }
+        if (imageUrls.length) {
+          const buffers = []
+          for (const u of imageUrls.slice(0, 10)) buffers.push(await padPhoto(await fetchCapped(u, 'Fotonya')))
+          return { kind: 'image', buffers, buffer: buffers[0], title: 'Instagram' }
+        }
+      }
+    } catch (err) {
+      log(`dl embed IG ${attempt + 1}/6 gagal:`, err?.message ?? err)
+    }
+    if (attempt < 5) await new Promise((r) => setTimeout(r, 5000))
+  }
+  // 3) oEmbed: foto utuh (rasio asli) — hanya untuk post /p/, bukan reel.
+  if (!isReel) {
+    try {
+      const res = await fetchRetry(
+        `https://www.instagram.com/api/v1/oembed/?url=${encodeURIComponent(postUrl)}`,
+        { headers: ua, signal: AbortSignal.timeout(30_000) },
+      )
+      const json = res.ok ? await res.json().catch(() => null) : null
+      log(`dl oembed IG -> HTTP ${res.status}${json?.thumbnail_url ? ' thumbnail' : ''}`)
+      if (json?.thumbnail_url) {
+        const buf = await fetchCapped(json.thumbnail_url, 'Fotonya')
+        return { kind: 'image', buffers: [await padPhoto(buf)], buffer: buf, title: String(json.title ?? 'Instagram').slice(0, 120) }
+      }
+    } catch (err) {
+      log('dl oembed IG gagal:', err?.message ?? err)
+    }
+  }
+  throw new Error(
+    isReel
+      ? 'Video Instagram lagi dibatasi server bot, belum bisa diunduh. Coba lagi beberapa menit lagi ya.'
+      : 'Instagram lagi membatasi server bot, belum bisa diunduh. Coba lagi beberapa menit lagi ya.',
   )
-    .replace(/&quot;/g, '"')
-    .replace(/&#0?64;/g, '@')
-    .replace(/&amp;/g, '&')
-    .slice(0, 120)
-  // Auto-detect: ada video_url -> video; tidak ada -> foto/carousel.
-  const rawVideo =
-    html.match(/video_url\\":\\"([^"]+)"/)?.[1] ??
-    html.match(/property="og:video(?::secure_url)?" content="([^"]+)"/)?.[1]
-  if (rawVideo) {
-    return { kind: 'video', buffer: await fetchCapped(unescapeUrl(rawVideo), 'Video HD-nya'), title }
-  }
-  const imageUrls = []
-  const seen = new Set()
-  const pushImage = (raw) => {
-    if (!raw) return
-    const u = unescapeUrl(raw)
-    const key = u.split('?')[0]
-    if (!seen.has(key)) { seen.add(key); imageUrls.push(u) }
-  }
-  for (const m of html.matchAll(/class="EmbeddedMediaImage"[^>]*\bsrc="([^"]+)"/g)) pushImage(m[1])
-  if (imageUrls.length === 0) {
-    for (const m of html.matchAll(/display_url\\":\\"([^"]+)"/g)) pushImage(m[1])
-  }
-  // og:image tidak dipakai: crop kotak, bukan foto utuh.
-  if (imageUrls.length === 0) throw new Error('Instagram lagi membatasi server bot (rate-limit). Coba lagi beberapa menit lagi ya.')
-  const buffers = []
-  for (const u of imageUrls.slice(0, 10)) {
-    buffers.push(await padPhoto(await fetchCapped(u, 'Fotonya')))
-  }
-  return { kind: 'image', buffers, buffer: buffers[0], title }
 }
 
 /**
@@ -466,7 +422,7 @@ const downloadVideo = async (url) => {
         return await downloadInstagramEmbed(url)
       } catch (igErr) {
         log('dl fallback Instagram gagal:', igErr?.message ?? igErr)
-        if (/64 MB/.test(igErr?.message ?? '')) throw igErr
+        throw igErr
       }
     }
     if (/(^|\.)tiktok\.com$/i.test(new URL(url).hostname)) {
