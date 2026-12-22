@@ -285,10 +285,15 @@ const downloadInstagramEmbed = async (url) => {
     }
     return buffer
   }
-  const title =
-    html.match(/property="og:title" content="([^"]+)"/)?.[1]?.slice(0, 120) ??
-    html.match(/class="EmbeddedMediaImage" alt="([^"]+)"/)?.[1]?.slice(0, 120) ??
+  const title = (
+    html.match(/property="og:title" content="([^"]+)"/)?.[1] ??
+    html.match(/class="EmbeddedMediaImage" alt="([^"]+)"/)?.[1] ??
     'Instagram'
+  )
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?64;/g, '@')
+    .replace(/&amp;/g, '&')
+    .slice(0, 120)
   // Auto-detect: ada video_url -> video; tidak ada -> foto/carousel.
   const rawVideo =
     html.match(/video_url\\":\\"([^"]+)"/)?.[1] ??
@@ -313,15 +318,22 @@ const downloadInstagramEmbed = async (url) => {
   const buffers = []
   for (const u of imageUrls.slice(0, 10)) {
     let buf = await fetchCapped(u, 'Fotonya')
-    // IG sering kirim WebP; WhatsApp image lebih aman JPEG — convert.
-    if (buf.length > 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') {
+    // File IG-nya sendiri utuh (mis. 1080x1344), tapi preview bubble
+    // WhatsApp memotong foto portrait di sisi/tepi. Pad ke kotak
+    // (tanpa crop/resize isi) + convert JPEG supaya preview tampil
+    // utuh sama seperti postingan.
+    {
       const dir = await mkdtemp(join(tmpdir(), 'dl-img-'))
       try {
-        await writeFile(join(dir, 'in.webp'), buf)
-        await runFfmpeg(['-y', '-i', join(dir, 'in.webp'), '-q:v', '2', join(dir, 'out.jpg')])
+        await writeFile(join(dir, 'in'), buf)
+        await runFfmpeg([
+          '-y', '-i', join(dir, 'in'),
+          '-vf', "pad='max(iw,ih)':'max(iw,ih)':'(ow-iw)/2':'(oh-ih)/2':color=black",
+          '-q:v', '2', join(dir, 'out.jpg'),
+        ])
         buf = await readFile(join(dir, 'out.jpg'))
       } catch (err) {
-        log('dl convert webp gagal, kirim apa adanya:', err?.message ?? err)
+        log('dl pad foto gagal, kirim apa adanya:', err?.message ?? err)
       } finally {
         await rm(dir, { recursive: true, force: true }).catch(() => undefined)
       }
