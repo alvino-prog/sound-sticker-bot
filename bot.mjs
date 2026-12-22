@@ -6,7 +6,7 @@
  *  - sstc  : stiker bersuara (video + audio aslinya, maks ~6 detik)
  *  - stc1  : stiker biasa 1:1 (center-crop kotak dulu)
  *  - sstc1 : stiker bersuara 1:1
- *  - dl    : unduh video HD (maks 1080p) dari link TikTok/X/Facebook/Instagram
+ *  - dl    : unduh video HD (maks 1080p) / foto Instagram dari link TikTok/X/Facebook/Instagram
  *            via yt-dlp, mis. ".dl https://vt.tiktok.com/..." (atau balas
  *            pesan berisi link dengan ".dl"). Batas: durasi maks 10 menit,
  *            ukuran maks 64 MB, 1 unduhan jalan bersamaan, cooldown 30 detik
@@ -241,34 +241,94 @@ const downloadInstagramEmbed = async (url) => {
     code = loc.match(/\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/)?.[1]
   }
   if (!code) throw new Error('kode post Instagram tidak ketemu')
-  const page = await fetchRetry(`https://www.instagram.com/p/${code}/embed/captioned/`, {
+  let page = await fetchRetry(`https://www.instagram.com/p/${code}/embed/captioned/`, {
     headers: ua,
     signal: AbortSignal.timeout(30_000),
   })
-  if (!page.ok) throw new Error(`embed Instagram HTTP ${page.status}`)
-  const html = await page.text()
-  const raw = html.match(/video_url\\":\\"([^"]+)"/)?.[1]
-  if (!raw) throw new Error('video_url tidak ada di embed Instagram')
-  // URL di embed dobel-escape: \\/ dan \\u0025 dsb.
-  const videoUrl = raw
-    .replace(/\\\\\//g, '/')
-    .replace(/\\\//g, '/')
-    .replace(/\\u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
-    .replace(/\\+$/, '')
-  const vid = await fetchRetry(videoUrl, { headers: ua, signal: AbortSignal.timeout(120_000) })
-  if (!vid.ok) throw new Error(`CDN Instagram HTTP ${vid.status}`)
-  const declared = Number(vid.headers.get('content-length') ?? 0)
-  if (declared > DL_MAX_BYTES) {
-    throw new Error('Video HD-nya lebih dari 64 MB, terlalu besar untuk dikirim.')
+  // IG kadang 429 sesaat dari IP datacenter — tunggu lalu coba lagi.
+  for (let attempt = 0; page.status === 429 && attempt < 2; attempt += 1) {
+    await new Promise((r) => setTimeout(r, 5000 * (attempt + 1)))
+    page = await fetchRetry(`https://www.instagram.com/p/${code}/embed/captioned/`, {
+      headers: ua,
+      signal: AbortSignal.timeout(30_000),
+    })
   }
-  const buffer = Buffer.from(await vid.arrayBuffer())
-  if (buffer.length === 0 || buffer.length > DL_MAX_BYTES) {
-    throw new Error('Video HD-nya lebih dari 64 MB, terlalu besar untuk dikirim.')
+  let html
+  if (page.ok) {
+    html = await page.text()
+  } else {
+    // Cadangan: halaman post biasa memuat og:image / og:video.
+    const main = await fetchRetry(`https://www.instagram.com/p/${code}/`, {
+      headers: ua,
+      signal: AbortSignal.timeout(30_000),
+    })
+    if (!main.ok) throw new Error(`embed Instagram HTTP ${page.status}`)
+    html = await main.text()
+  }
+  const unescapeUrl = (raw) =>
+    raw
+      .replace(/&amp;/g, '&')
+      .replace(/\\\\\//g, '/')
+      .replace(/\\\//g, '/')
+      .replace(/\\u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+      .replace(/\\+$/, '')
+  const fetchCapped = async (mediaUrl, label) => {
+    const res = await fetchRetry(mediaUrl, { headers: ua, signal: AbortSignal.timeout(120_000) })
+    if (!res.ok) throw new Error(`CDN Instagram HTTP ${res.status}`)
+    const declared = Number(res.headers.get('content-length') ?? 0)
+    if (declared > DL_MAX_BYTES) {
+      throw new Error(`${label} lebih dari 64 MB, terlalu besar untuk dikirim.`)
+    }
+    const buffer = Buffer.from(await res.arrayBuffer())
+    if (buffer.length === 0 || buffer.length > DL_MAX_BYTES) {
+      throw new Error(`${label} lebih dari 64 MB, terlalu besar untuk dikirim.`)
+    }
+    return buffer
   }
   const title =
     html.match(/property="og:title" content="([^"]+)"/)?.[1]?.slice(0, 120) ??
-    'Instagram video'
-  return { buffer, title }
+    html.match(/class="EmbeddedMediaImage" alt="([^"]+)"/)?.[1]?.slice(0, 120) ??
+    'Instagram'
+  // Auto-detect: ada video_url -> video; tidak ada -> foto/carousel.
+  const rawVideo =
+    html.match(/video_url\\":\\"([^"]+)"/)?.[1] ??
+    html.match(/property="og:video(?::secure_url)?" content="([^"]+)"/)?.[1]
+  if (rawVideo) {
+    return { kind: 'video', buffer: await fetchCapped(unescapeUrl(rawVideo), 'Video HD-nya'), title }
+  }
+  const imageUrls = []
+  const seen = new Set()
+  const pushImage = (raw) => {
+    if (!raw) return
+    const u = unescapeUrl(raw)
+    const key = u.split('?')[0]
+    if (!seen.has(key)) { seen.add(key); imageUrls.push(u) }
+  }
+  for (const m of html.matchAll(/class="EmbeddedMediaImage"[^>]*\bsrc="([^"]+)"/g)) pushImage(m[1])
+  if (imageUrls.length === 0) {
+    for (const m of html.matchAll(/display_url\\":\\"([^"]+)"/g)) pushImage(m[1])
+  }
+  if (imageUrls.length === 0) pushImage(html.match(/property="og:image" content="([^"]+)"/)?.[1])
+  if (imageUrls.length === 0) throw new Error('video_url/foto tidak ada di embed Instagram')
+  const buffers = []
+  for (const u of imageUrls.slice(0, 10)) {
+    let buf = await fetchCapped(u, 'Fotonya')
+    // IG sering kirim WebP; WhatsApp image lebih aman JPEG — convert.
+    if (buf.length > 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') {
+      const dir = await mkdtemp(join(tmpdir(), 'dl-img-'))
+      try {
+        await writeFile(join(dir, 'in.webp'), buf)
+        await runFfmpeg(['-y', '-i', join(dir, 'in.webp'), '-q:v', '2', join(dir, 'out.jpg')])
+        buf = await readFile(join(dir, 'out.jpg'))
+      } catch (err) {
+        log('dl convert webp gagal, kirim apa adanya:', err?.message ?? err)
+      } finally {
+        await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+      }
+    }
+    buffers.push(buf)
+  }
+  return { kind: 'image', buffers, buffer: buffers[0], title }
 }
 
 /**
@@ -300,7 +360,7 @@ const downloadTiktokFallback = async (url) => {
   if (buffer.length === 0 || buffer.length > DL_MAX_BYTES) {
     throw new Error('Video HD-nya lebih dari 64 MB, terlalu besar untuk dikirim.')
   }
-  return { buffer, title: String(data?.title ?? 'TikTok video').slice(0, 120) }
+  return { kind: 'video', buffer, title: String(data?.title ?? 'TikTok video').slice(0, 120) }
 }
 
 /**
@@ -341,6 +401,14 @@ const downloadVideo = async (url) => {
     throw new Error('Link tidak bisa dibaca. Pastikan videonya publik dan linknya benar.')
   }
   if (info?.is_live) throw new Error('Video live tidak bisa diunduh.')
+  // Post foto Instagram: yt-dlp kadang probe sukses tapi isinya gambar,
+  // bukan video — ambil lewat embed supaya terkirim sebagai foto.
+  if (
+    /(^|\.)instagram\.com$/i.test(new URL(url).hostname) &&
+    (/^(jpe?g|png|webp)$/i.test(info?.ext ?? '') || info?.vcodec === 'none')
+  ) {
+    return downloadInstagramEmbed(url)
+  }
   const duration = Number(info?.duration ?? 0)
   if (duration > DL_MAX_DURATION_S) {
     throw new Error(`Video kepanjangan (${Math.ceil(duration / 60)} menit). Maks 10 menit.`)
@@ -381,7 +449,7 @@ const downloadVideo = async (url) => {
     if (size === 0 || size > DL_MAX_BYTES) {
       throw new Error('Video HD-nya lebih dari 64 MB, terlalu besar untuk dikirim.')
     }
-    return { buffer: await readFile(filePath), title }
+    return { kind: 'video', buffer: await readFile(filePath), title }
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => undefined)
   }
@@ -490,8 +558,8 @@ const HELP_TEXT = [
   '• .stc1 — stiker biasa 1:1',
   '• .sstc1 — stiker bersuara 1:1',
   '',
-  '⬇️ *Download Video HD*',
-  '• .dl <link> — TikTok / X / Facebook / Instagram',
+  '⬇️ *Download Video HD / Foto*',
+  '• .dl <link> — TikTok / X / Facebook / Instagram (video & foto IG)',
   '  Maks 1080p, 10 menit, 64 MB',
   '',
   'ℹ️ *Lainnya*',
@@ -596,10 +664,21 @@ client.on('message', async (msg) => {
         return
       }
       dlCooldownUntil.set(msg.senderId, now + DL_COOLDOWN_MS)
-      await client.send(target).reply(msg.message()).text('Mengunduh video HD... ⏳')
-      const { buffer, title } = await runDlQueued(() => downloadVideo(url))
-      await client.send(target).reply(msg.message()).video(buffer, { caption: title })
-      log('dl terkirim ke', target, `(${buffer.length} byte)`)
+      await client.send(target).reply(msg.message()).text('Mengunduh... ⏳')
+      const result = await runDlQueued(() => downloadVideo(url))
+      if (result.kind === 'image') {
+        const buffers = result.buffers ?? [result.buffer]
+        for (let i = 0; i < buffers.length; i += 1) {
+          await client
+            .send(target)
+            .reply(msg.message())
+            .image(buffers[i], i === 0 ? { caption: result.title } : {})
+        }
+        log('dl foto terkirim ke', target, `(${buffers.length} foto)`)
+      } else {
+        await client.send(target).reply(msg.message()).video(result.buffer, { caption: result.title })
+        log('dl terkirim ke', target, `(${result.buffer.length} byte)`)
+      }
     } catch (err) {
       log('dl gagal:', err?.message ?? err)
       // .text() bukan Promise — jangan .catch() langsung (crash).

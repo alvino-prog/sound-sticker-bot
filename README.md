@@ -11,7 +11,7 @@ C.C Bot — bot WhatsApp sederhana berbasis [Zaileys](https://github.com/zeative
 | `.sstc` | Stiker bersuara (video + audio aslinya, maks ~6 detik) |
 | `.stc1` | Stiker biasa 1:1 (center-crop kotak dulu) |
 | `.sstc1` | Stiker bersuara 1:1 |
-| `.dl <link>` | Unduh video HD TikTok/X/Facebook/Instagram via yt-dlp (maks 1080p, 10 menit, 64 MB; balas pesan berisi link dengan `.dl` juga bisa) |
+| `.dl <link>` | Unduh video HD TikTok/X/Facebook/Instagram + foto Instagram (auto-detect) via yt-dlp (maks 1080p, 10 menit, 64 MB; balas pesan berisi link dengan `.dl` juga bisa) |
 | `.help` | Daftar perintah ini (kirim sebagai pesan teks, tanpa media) |
 
 1. Kirim **foto/video dengan perintah sebagai caption**, mis. kirim video
